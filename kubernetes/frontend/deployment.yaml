@@ -1,0 +1,43 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cloudcart-frontend
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: cloudcart-frontend
+  template:
+    metadata:
+      labels:
+        app: cloudcart-frontend
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: cloudcart-frontend
+          image: 120300898087.dkr.ecr.ap-south-1.amazonaws.com/cloudcart-frontend:v1
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: BACKEND_HOST
+              value: cloudcart-backend-service
+          ports:
+            - containerPort: 80
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 150m
+              memory: 128Mi
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 80
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /
+              port: 80
+            initialDelaySeconds: 15
+            periodSeconds: 20

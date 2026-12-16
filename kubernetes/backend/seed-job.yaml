@@ -1,0 +1,54 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: cloudcart-db-seed
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 3600
+  activeDeadlineSeconds: 300
+  template:
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      containers:
+        - name: seed
+          image: 120300898087.dkr.ecr.ap-south-1.amazonaws.com/cloudcart-backend:v1
+          imagePullPolicy: IfNotPresent
+          workingDir: /srv
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              # Only run against a fresh schema. The upstream script prints passwords.
+              python - <<'PY'
+              from app.database import engine
+              with engine.connect() as conn:
+                  if conn.exec_driver_sql("SELECT EXISTS (SELECT FROM users) OR EXISTS (SELECT FROM products)").scalar():
+                      raise SystemExit("Refusing to seed an existing catalog")
+              PY
+              python -m app.seed >/dev/null
+              # Prevent use of the publicly documented demo passwords on RDS.
+              python - <<'PY'
+              import secrets
+              from app.database import engine
+              from app.utils.security import hash_password
+              from sqlalchemy import text
+              with engine.begin() as conn:
+                  for email in ("admin@kart.com", "john@example.com"):
+                      result = conn.execute(text("UPDATE users SET password_hash=:hash WHERE email=:email"),
+                                            {"email": email, "hash": hash_password(secrets.token_hex(32))})
+                      if result.rowcount != 1:
+                          raise RuntimeError("Unexpected demo account count")
+              print("Seed complete. Demo passwords randomized.")
+              PY
+          envFrom:
+            - configMapRef:
+                name: cloudcart-backend-config
+            - secretRef:
+                name: cloudcart-backend-secret
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 300m
+              memory: 256Mi
