@@ -116,3 +116,20 @@ output "rds_port" {
 output "rds_database_name" {
   value = module.rds.rds_database_name
 }
+
+module "github_oidc" {
+  source               = "../../modules/github-oidc"
+  github_owner         = "Cloud-techhh"
+  github_owner_id      = 342592671
+  github_repository    = "e-kart-aws-devops-platform"
+  github_repository_id = 1499687738
+  github_branch        = "main"
+  ecr_repository_arns = [
+    module.ecr.repository_arns["cloudcart-backend"],
+    module.ecr.repository_arns["cloudcart-frontend"]
+  ]
+}
+
+output "github_actions_role_arn" {
+  value = module.github_oidc.github_actions_role_arn
+}

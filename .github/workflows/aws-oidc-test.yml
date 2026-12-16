@@ -1,0 +1,31 @@
+name: AWS OIDC Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: cloudcart-${{ github.run_id }}
+      - name: Verify assumed role
+        env:
+          ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+        run: |
+          identity=$(aws sts get-caller-identity)
+          echo "$identity"
+          account=$(cut -d: -f5 <<< "$ROLE_ARN")
+          test "$(jq -r .Arn <<< "$identity")" = "arn:aws:sts::$account:assumed-role/cloudcart-github-actions-role/cloudcart-$GITHUB_RUN_ID"
