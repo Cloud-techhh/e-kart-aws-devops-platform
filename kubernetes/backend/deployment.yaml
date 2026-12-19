@@ -5,7 +5,7 @@ metadata:
   annotations:
     gitops-test: "v2"
 spec:
-  replicas: 1
+  # The HPA owns spec.replicas so GitOps syncs preserve the live count.
   selector:
     matchLabels:
       app: cloudcart-backend
