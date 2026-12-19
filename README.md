@@ -1,692 +1,153 @@
-# ☁️ CloudCart — Production-Oriented AWS DevOps Platform
+# CloudCart | AWS deployment and GitOps
 
-> A production-style cloud-native deployment of a full-stack e-commerce application using AWS, Terraform, Docker, Kubernetes, GitHub Actions, OIDC, Amazon EKS, Amazon ECR, Amazon RDS, Argo CD, GitOps, and private VPC networking.
+CloudCart is a production-oriented deployment of [e-kart](https://github.com/prabhu-sagar/e-kart) on AWS in Mumbai. The deployment separates publishing an image from authorizing its rollout, keeping cluster credentials out of CI.
 
----
+The frontend runs on **AWS Amplify**. For the backend, **GitHub Actions** publishes a scanned image and changes one line in Git. **Argo CD** reconciles that change on EKS. A **Horizontal Pod Autoscaler** owns the replica count.
 
-## Overview
+## Detailed End-to-End Documentation
 
-CloudCart is an advanced Cloud & DevOps portfolio project built around the open-source [e-kart](https://github.com/prabhu-sagar/e-kart) application.
+[CloudCart architecture and operations guide](docs/end-to-end-architecture.md) covers the runtime, network, delivery pipeline, monitoring, deployment from scratch, troubleshooting and safe teardown.
 
-The focus of this repository is not only application deployment, but the complete engineering platform around it:
+[Verified release](https://github.com/Cloud-techhh/e-kart-aws-devops-platform/actions/runs/50533665095) · [Image security review](docs/backend-image-review.md) · [GitOps operations](docs/argocd-readiness.md)
 
-- Infrastructure as Code
-- private cloud networking
-- managed Kubernetes
-- containerized workloads
-- managed database services
-- CI automation
-- keyless AWS authentication
-- GitOps continuous delivery
-- health checks
-- resource management
-- database migrations
-- secure configuration handling
-- reproducible infrastructure
-- cost-aware AWS operations
+## Verified results
 
-The platform follows a layered architecture in which application code, CI, infrastructure, Kubernetes state, and database lifecycle are independently managed.
+These are point-in-time observations from the development environment on 20 December 2026. The endpoints may be offline between demonstrations.
 
----
+| Check | Observed result | Scope |
+| --- | --- | --- |
+| Browser journey | 14 products in the catalog, registration, login and authenticated profile passed | HTTPS storefront and API, with no CORS or mixed-content errors |
+| Controlled load | **16,095 of 16,095 HTTP 200 responses (100%)** in 90 seconds | Internal GET requests to `/health` through the ClusterIP Service |
+| Autoscaling | **1 → 2 → 1** Ready replicas | CPU peaked at 111% of the request. The extra pod became Ready and scaled down automatically. |
+| Image security | **0 HIGH / 0 CRITICAL** | Trivy included unfixed findings on the published AMD64 image. ECR also returned no findings for that build. |
+| Image size | 81.7 MB → 50.9 MB, about 38% smaller | Docker-reported image sizes for the deployed revisions |
 
-# Hosting architecture
+The load test measured API liveness. It did not exercise checkout, database throughput or the public gateway at that request rate. Separate HTTPS probes succeeded during scaling, and the products API returned 14 records afterward.
 
-The frontend is moving to AWS Amplify Hosting. GitHub Actions validates the frontend build. Amplify owns deployment once the GitHub App is connected.
-
-- Frontend — GitHub main → Amplify Hosting → React 18 / Vite → default HTTPS domain `https://main.<app-id>.amplifyapp.com`.
-- Backend — Internet → HTTP Application Load Balancer → Kubernetes Ingress → FastAPI on EKS → private RDS PostgreSQL.
-
-Select the monorepo root `app/frontend` in Amplify. Set `AMPLIFY_MONOREPO_APP_ROOT` to the same path and enable automatic builds on main. The root `amplify.yml` runs `npm ci` and `npm run build` and publishes `dist`. Add this 200 rewrite in Amplify Hosting for BrowserRouter deep links, preserving static files.
-
-```json
-[
-  {
-    "source": "</^[^.]+$|\\.(?!(css|gif|ico|jpg|jpeg|js|png|txt|svg|woff|woff2|ttf|map|json|webp|avif|webmanifest)$)([^.]+$)/>",
-    "target": "/index.html",
-    "status": "200"
-  }
-]
-```
-
-Set the public build variable `VITE_API_URL` to the API base ending in `/api`. The current HTTP ALB URL is for build validation only. Browsers block HTTP API requests from HTTPS pages as mixed content. Before sign-in or checkout, provide an HTTPS API, allow the exact Amplify origin in backend CORS and rebuild. CORS alone cannot fix mixed content.
-
-Kustomize manages only the backend. Frontend manifests, container configuration and ECR repository remain for rollback. Argo CD restoration is pending.
-
-## Previous infrastructure design (historical reference)
+## Runtime architecture
 
 ```mermaid
-flowchart TB
-
-    %% =========================================================
-    %% Developer / Source Control
-    %% =========================================================
-
-    DEV["Developer<br/>VS Code / Git"]
-
-    REPO["GitHub Repository<br/><br/>Application Code<br/>Terraform IaC<br/>Kubernetes Manifests<br/>GitHub Actions"]
-
-    DEV -->|"git push"| REPO
-
-
-    %% =========================================================
-    %% CI
-    %% =========================================================
-
-    subgraph CI["Continuous Integration"]
-        direction LR
-
-        CHECK["Application Validation"]
-        BUILDX["Docker Buildx<br/>linux/amd64"]
-        OIDC["GitHub OIDC<br/>AWS STS"]
-        PUSH["Push Versioned Image"]
-
-        CHECK --> BUILDX
-        BUILDX --> OIDC
-        OIDC --> PUSH
-    end
-
-    REPO --> CHECK
-
-
-    %% =========================================================
-    %% Registry
-    %% =========================================================
-
-    ECR["Amazon ECR<br/><br/>cloudcart-backend<br/>cloudcart-frontend"]
-
-    PUSH --> ECR
-
-
-    %% =========================================================
-    %% GitOps
-    %% =========================================================
-
-    MANIFESTS["Kubernetes Desired State<br/>Git Repository"]
-
-    ARGO["Argo CD<br/>GitOps Controller"]
-
-    REPO --> MANIFESTS
-    MANIFESTS -->|"Watch / Reconcile"| ARGO
-
-
-    %% =========================================================
-    %% Terraform
-    %% =========================================================
-
-    TF["Terraform<br/>Infrastructure as Code"]
-
-    REPO --> TF
-
-
-    %% =========================================================
-    %% AWS
-    %% =========================================================
-
-    subgraph AWS["AWS Region — ap-south-1"]
-
-        direction TB
-
-        %% =====================================================
-        %% VPC
-        %% =====================================================
-
-        subgraph VPC["CloudCart VPC — 10.0.0.0/16"]
-
-            direction TB
-
-            %% -------------------------------------------------
-            %% Public Layer
-            %% -------------------------------------------------
-
-            subgraph PUBLIC["Public Network Layer"]
-
-                direction LR
-
-                IGW["Internet Gateway"]
-
-                PUBA["Public Subnet<br/>10.0.1.0/24<br/>ap-south-1a"]
-
-                PUBB["Public Subnet<br/>10.0.2.0/24<br/>ap-south-1b"]
-
-                NAT["NAT Gateway<br/>Elastic IP"]
-
-                IGW --> PUBA
-                IGW --> PUBB
-
-                PUBA --> NAT
-            end
-
-
-            %% -------------------------------------------------
-            %% Private Layer
-            %% -------------------------------------------------
-
-            subgraph PRIVATE["Private Application & Data Layer"]
-
-                direction TB
-
-                PRA["Private Subnet<br/>10.0.11.0/24<br/>ap-south-1a"]
-
-                PRB["Private Subnet<br/>10.0.12.0/24<br/>ap-south-1b"]
-
-
-                %% =============================================
-                %% EKS
-                %% =============================================
-
-                subgraph EKS["Amazon EKS — cloudcart-dev-eks"]
-
-                    direction TB
-
-                    NODE["Managed Node Group<br/>Private Worker Node"]
-
-                    subgraph APP["Kubernetes Application Workloads"]
-
-                        direction LR
-
-                        FRONTEND["Frontend Deployment<br/><br/>React 18<br/>Nginx"]
-
-                        FSVC["Frontend Service<br/>ClusterIP"]
-
-                        BSVC["Backend Service<br/>ClusterIP"]
-
-                        BACKEND["Backend Deployment<br/><br/>FastAPI<br/>Uvicorn"]
-
-                    end
-
-                    subgraph CONFIG["Application Configuration"]
-
-                        direction LR
-
-                        CM["ConfigMap<br/><br/>DB Host<br/>DB Port<br/>DB Name<br/>Application Settings"]
-
-                        SEC["Kubernetes Secret<br/><br/>DB Username<br/>DB Password<br/>JWT Secret"]
-
-                    end
-
-                    subgraph OPS["Operational Kubernetes Jobs"]
-
-                        direction LR
-
-                        MIG["Alembic<br/>Migration Job"]
-
-                        SEED["Database<br/>Seed Job"]
-
-                    end
-
-                    NODE --> FRONTEND
-                    NODE --> BACKEND
-
-                    FRONTEND --> FSVC
-                    FSVC -->|"/api"| BSVC
-                    BSVC --> BACKEND
-
-                    CM --> BACKEND
-                    SEC --> BACKEND
-                end
-
-
-                %% =============================================
-                %% RDS
-                %% =============================================
-
-                RDS["Amazon RDS PostgreSQL 16<br/><br/>Private<br/>Encrypted Storage<br/>Security Group Restricted"]
-
-                BACKEND -->|"TCP 5432"| RDS
-                MIG -->|"Schema Migration"| RDS
-                SEED -->|"Demo Data"| RDS
-
-            end
-
-
-            %% -------------------------------------------------
-            %% AWS Private Service Connectivity
-            %% -------------------------------------------------
-
-            subgraph ENDPOINTS["AWS Private Service Connectivity"]
-
-                direction LR
-
-                ECRAPI["ECR API<br/>Interface Endpoint"]
-
-                ECRDKR["ECR DKR<br/>Interface Endpoint"]
-
-                EC2EP["EC2<br/>Interface Endpoint"]
-
-                STSEP["STS<br/>Interface Endpoint"]
-
-                S3EP["S3<br/>Gateway Endpoint"]
-
-            end
-
-            NODE --> ECRAPI
-            NODE --> ECRDKR
-            NODE --> EC2EP
-            NODE --> STSEP
-            NODE --> S3EP
-
-
-            %% -------------------------------------------------
-            %% Controlled outbound traffic
-            %% -------------------------------------------------
-
-            PRA -->|"Outbound Internet"| NAT
-            PRB -->|"Outbound Internet"| NAT
+flowchart TD
+    Browser["Browser"] -->|HTTPS| Amplify["AWS Amplify · React and Vite"]
+    Browser -->|HTTPS API requests| Gateway["API Gateway · HTTP API"]
+    subgraph VPC["AWS VPC · ap-south-1"]
+        ALB["Internet-facing ALB"]
+        subgraph EKS["EKS · one worker in a private subnet"]
+            Pods["FastAPI pods · 1 to 3"]
+            Service["ClusterIP Service · 8000"]
+            Ingress["Ingress · /api/* and /health"]
+            HPA["CPU-based HPA"]
+            Metrics["Metrics Server"]
+            Prom["Prometheus"]
+            Grafana["Grafana · local port-forward"]
         end
+        DB[("Private RDS PostgreSQL")]
     end
-
-
-    %% =========================================================
-    %% External Relationships
-    %% =========================================================
-
-    INTERNET["Internet"]
-
-    INTERNET --> IGW
-
-    TF -->|"Provision / Modify / Destroy"| AWS
-
-    ECR -->|"Pull Versioned Images"| NODE
-
-    ARGO -->|"Reconcile Kubernetes State"| EKS
+    Gateway -->|HTTP| ALB
+    Ingress -.->|AWS Load Balancer Controller| ALB
+    Ingress -.->|references| Service
+    Service -.->|selects| Pods
+    ALB -->|IP targets on port 8000| Pods
+    Pods -->|PostgreSQL| DB
+    Metrics --> HPA
+    HPA -.->|scales Deployment| Pods
+    Grafana -->|queries| Prom
+    Prom -->|scrapes| Sources["Kubelet and kube-state-metrics"]
 ```
 
----
+Solid arrows show requests or data flow. Dotted arrows show configuration and control. The browser loads the SPA from Amplify and calls API Gateway directly. The ALB uses pod IP targets from the Ingress backend Service.
 
-# Planned backend delivery flow
+**Transport limitation.** API Gateway terminates HTTPS and forwards requests to a public ALB over HTTP. The origin is directly reachable and the final hop is unencrypted. Use disposable test data only. Sensitive workloads need encrypted origin traffic and restricted origin access.
 
-The platform separates continuous integration from continuous delivery.
+## Technology stack
 
-```text
-Developer
-   │
-   │ git push
-   ▼
-GitHub Repository
-   │
-   ▼
-GitHub Actions
-   │
-   ├── Validate Application
-   ├── Build Docker Image
-   ├── Build linux/amd64 Artifact
-   ├── Authenticate to AWS with OIDC
-   └── Push Image to Amazon ECR
-   │
-   ▼
-Amazon ECR
-   │
-   ▼
-Kubernetes Manifest
-   │
-   ▼
-Git Repository
-   │
-   ▼
-Argo CD
-   │
-   ▼
-Amazon EKS
-   │
-   └── Backend Deployment
-          │
-          ▼
-     Amazon RDS
+| Layer | Tools and responsibilities |
+| --- | --- |
+| Storefront | React 18, Vite, React Router and Axios. [Amplify build](amplify.yml) publishes `app/frontend/dist` from `main`. |
+| API and data | Python 3.12, FastAPI, Uvicorn, SQLAlchemy, Alembic and PostgreSQL |
+| Infrastructure | Terraform, VPC, private subnets, EKS managed node group, IAM, ECR and encrypted Single-AZ RDS |
+| Delivery | Docker Buildx, GitHub Actions, AWS OIDC, Trivy, Kustomize and Argo CD |
+| Operations | Helm, Prometheus, Grafana, kube-state-metrics, Metrics Server and Kubernetes HPA |
+
+## Deployment flow
+
+1. Provision networking, IAM, registries, EKS and private PostgreSQL. Bootstrap the AWS Load Balancer Controller with its service account role. Supply database and JWT credentials outside Git.
+2. Run Alembic and optional demo seeding as explicit one-time operations. Keep these jobs outside continuous reconciliation.
+3. Bootstrap [Argo CD’s Application](kubernetes/argocd/application.yaml). Its [Kustomize allowlist](kubernetes/kustomization.yaml) reconciles the backend ConfigMap, Deployment, Service, Ingress and HPA. The Ingress provisions the ALB used by the HTTP API.
+4. Amplify builds the frontend with `npm ci` and `npm run build`. Set `VITE_API_URL` to the HTTPS API base ending in `/api`, rebuild, and allow the exact frontend origin in FastAPI. The SPA rewrite preserves static assets.
+5. Install Metrics Server for CPU scaling and the separate monitoring release for observability. Neither the frontend nor monitoring belongs to the backend Application.
+
+**Reproducibility.** This diagram describes the verified runtime. The [committed Terraform environment](terraform/environments/dev/) covers only part of it. Worker sizing, NAT, load balancer controller IAM, Amplify and API Gateway changes still require a separate infrastructure review and commit. Review a fresh plan against the correct state before using Terraform.
+
+## Backend CI/CD and GitOps
+
+```mermaid
+flowchart TD
+    Push["Backend or workflow change on main"] --> Test["Validate FastAPI import and health route"]
+    Test --> Build["Build linux/amd64 with Buildx"]
+    OIDC["GitHub OIDC → AWS STS"] -->|Temporary credentials| Publish
+    Build --> Publish["Publish immutable full SHA tag to ECR"]
+    Publish --> Scan["Scan published image with Trivy"]
+    Scan -->|Scanner error or fixable HIGH or CRITICAL| Halt["Stop promotion"]
+    Scan -->|Pass| Bot["Bot changes only the Deployment image"]
+    Bot --> Git["Rebase and push manifest commit to main"]
+    Git --> Argo["Argo CD watches kubernetes/"]
+    Argo --> Rollout["EKS rolling update"]
+    Rollout --> Ready["New pod Ready, old pod removed"]
 ```
 
-This provides clear responsibility boundaries:
+The [backend workflow](.github/workflows/backend-ci.yml) filters pushes to backend source and workflow changes. A manifest-only commit cannot start another image build. A retry reuses the immutable tag and repeats the scan. A separate job with Git write permission checks for newer backend changes before pushing.
 
-| Layer | Responsibility |
-|---|---|
-| GitHub | Source of truth |
-| GitHub Actions | CI |
-| Amazon ECR | Container registry |
-| Argo CD | CD / GitOps reconciliation |
-| Amazon EKS | Runtime |
-| Amazon RDS | Persistent database |
-| Terraform | Infrastructure lifecycle |
+Argo CD tracks `main` with automated sync, pruning and self-healing. Removing a tracked resource can delete its live counterpart. The Deployment omits `spec.replicas` so reconciliation preserves the HPA’s decision. To roll back, verify that the previous image still exists in ECR and revert the image change through Git.
 
----
+**Trace a release.** [Source b2246ac](https://github.com/Cloud-techhh/e-kart-aws-devops-platform/commit/b2246ac) → [successful pipeline](https://github.com/Cloud-techhh/e-kart-aws-devops-platform/actions/runs/50533665095) → [bot commit e5073b5](https://github.com/Cloud-techhh/e-kart-aws-devops-platform/commit/e5073b5) → Argo CD Synced and Healthy. The running digest matched ECR.
 
-# Technology Stack
+## Security controls
 
-## Application
+- The GitHub OIDC trust binds the repository and `main` branch. The publishing job uses temporary credentials for ECR. CI has no Kubernetes deployment credentials.
+- Backend ECR tags are immutable with scan-on-push. Trivy blocks fixable HIGH and CRITICAL vulnerabilities before promotion. Unfixed findings require separate review. See the [package-level review](docs/backend-image-review.md) for the scanner coverage caveat.
+- FastAPI runs as a non-root user with service account token mounting disabled. The backend remains ClusterIP. RDS is private and encrypted at rest with restricted PostgreSQL ingress.
+- Grafana and Argo CD use local port-forwarding. Secrets and Terraform state stay outside version control.
 
-| Technology | Usage |
-|---|---|
-| React 18 | Frontend |
-| Vite | Frontend build tooling |
-| Axios | HTTP client |
-| Nginx | Static frontend serving and reverse proxy |
-| FastAPI | Backend REST API |
-| Uvicorn | ASGI runtime |
-| SQLAlchemy | ORM |
-| Alembic | Database migrations |
-| PostgreSQL 16 | Relational database |
-| JWT | Authentication |
-| bcrypt | Password hashing |
+## Monitoring and autoscaling
 
-## Cloud & DevOps
+The six-panel dashboard shows backend CPU, memory, restarts, available versus desired replicas, and node CPU and memory. Prometheus scrapes every 30 seconds. All three targets were up. Monitoring used about 11m CPU and 306 MiB of working memory in one light-load sample. See the [monitoring access guide](docs/end-to-end-architecture.md#monitoring-and-autoscaling) for validation commands.
 
-| Technology | Usage |
-|---|---|
-| AWS | Cloud infrastructure |
-| Amazon EKS | Managed Kubernetes |
-| Amazon ECR | Private container registry |
-| Amazon RDS | Managed PostgreSQL |
-| AWS VPC | Network isolation |
-| AWS PrivateLink | Private AWS API connectivity |
-| AWS IAM | Authorization |
-| AWS STS | Temporary credentials |
-| Terraform | Infrastructure as Code |
-| Docker | Containerization |
-| Docker Compose | Local development |
-| Docker Buildx | Cross-platform builds |
-| Kubernetes | Workload orchestration |
-| GitHub Actions | CI |
-| GitHub OIDC | Keyless AWS authentication |
-| Argo CD | GitOps CD |
-| Kustomize | Kubernetes manifest management |
-| Git | Version control |
+Metrics Server supplies the HPA independently of Prometheus. The [HPA](kubernetes/backend/hpa.yaml) targets 60% of a 100m CPU request, approximately 60m per pod. The backend retains its 300m CPU limit and 128 MiB / 384 MiB memory request and limit.
 
----
+| Test phase | Ready replicas | Backend CPU relative to request | Node CPU |
+| --- | ---: | ---: | ---: |
+| Before | 1 | 2% | 4% |
+| During, sampled peaks | 2 | 111% | 18% |
+| After | 1 | 2% | 4% |
 
-# Repository Structure
+Scale-up waits 15 seconds and adds at most one pod per 45 seconds. Scale-down waits 120 seconds and removes at most one per minute. The worker showed no memory pressure. The configured ceiling of three replicas was not exercised.
 
-```text
-Cloud-Project/
-│
-├── app/
-│   ├── backend/
-│   │   ├── app/
-│   │   ├── alembic/
-│   │   ├── Dockerfile
-│   │   └── requirements.txt
-│   │
-│   ├── frontend/
-│   │   ├── src/
-│   │   ├── Dockerfile
-│   │   └── nginx.conf
-│   │
-│   ├── compose.yaml
-│   └── .env
-│
-├── terraform/
-│   ├── modules/
-│   │   ├── vpc/
-│   │   ├── vpc-endpoints/
-│   │   ├── iam/
-│   │   ├── ecr/
-│   │   ├── eks/
-│   │   ├── rds/
-│   │   └── github-oidc/
-│   │
-│   └── environments/
-│       └── dev/
-│
-├── kubernetes/
-│   ├── backend/
-│   ├── frontend/
-│   ├── argocd/
-│   └── kustomization.yaml
-│
-├── .github/
-│   └── workflows/
-│       ├── backend-ci.yml
-│       └── frontend-ci.yml
-│
-├── docs/
-├── .gitignore
-└── README.md
-```
+## Cost and availability tradeoffs
 
----
+| Choice | Benefit and limitation |
+| --- | --- |
+| One On-Demand c7i-flex.large worker | Limits compute spend. HPA shares the same worker, so node failure interrupts the API. |
+| Single-AZ RDS | Reduces database cost and leaves no Multi-AZ standby. |
+| One NAT Gateway | Supports GitHub and external registry access. Both private subnets depend on one AZ, and cross-AZ traffic can incur charges. |
+| Lightweight monitoring | Six-hour retention, ephemeral volumes and no public monitoring load balancer. Pod replacement loses local history. Grafana used about 81% of its memory limit in one sample. |
+| Five-image ECR lifecycle policy | Bounds registry storage and shortens the rollback window. |
 
-# Local Development
+EKS, the worker, RDS, NAT, ALB and interface endpoints can incur charges even when the storefront is idle. Review idle resources and backups before any teardown.
 
-The application can run completely locally without AWS.
+## Run locally
 
-Local orchestration uses:
+The application is adapted from [prabhu-sagar/e-kart](https://github.com/prabhu-sagar/e-kart), originally checked out at `fd0ef9b`. Start Docker and run from the repository root with Docker Compose and OpenSSL available.
 
-```text
-app/compose.yaml
-```
-
-The application source originated from:
-
-```text
-https://github.com/prabhu-sagar/e-kart
-```
-
-Initial upstream revision:
-
-```text
-fd0ef9b
-```
-
----
-
-## Local Services
-
-| Service | Technology | Address |
-|---|---|---|
-| Frontend | React + Vite + Nginx | `http://127.0.0.1:5173` |
-| Backend | FastAPI | `http://127.0.0.1:8000` |
-| Swagger | OpenAPI | `http://127.0.0.1:8000/docs` |
-| Health | FastAPI | `http://127.0.0.1:8000/health` |
-| PostgreSQL | PostgreSQL 16 | `db:5432` |
-
----
-
-# Start Locally
-
-Start the local Docker runtime:
-
-```bash
-colima start
-```
-
-Move into the application directory:
-
-```bash
+```sh
 cd app
-```
-
-Generate local development secrets if required:
-
-```bash
 if [ ! -f .env ]; then
-  (
-    umask 077
-
-    printf 'DATABASE_PASSWORD=%s\nSECRET_KEY=%s\n' \
-      "$(openssl rand -hex 24)" \
-      "$(openssl rand -hex 32)" > .env
-  )
+  (umask 077; printf 'DATABASE_PASSWORD=%s\nSECRET_KEY=%s\n' \
+    "$(openssl rand -hex 24)" "$(openssl rand -hex 32)" > .env)
 fi
-```
-
-Start all services:
-
-```bash
 docker compose up --build -d --wait
-```
-
-Verify:
-
-```bash
 docker compose ps
+curl -fsS http://127.0.0.1:8000/health
 ```
 
----
-
-# Database Initialization
-
-Alembic is used for schema migrations.
-
-On a fresh database:
-
-```bash
-docker compose exec backend python -m app.seed
-```
-
-This loads the demo product catalog.
-
----
-
-# Local Configuration
-
-Sensitive local values remain in:
-
-```text
-app/.env
-```
-
-Examples:
-
-```text
-DATABASE_PASSWORD
-SECRET_KEY
-```
-
-The environment file is excluded from Git.
-
----
-
-# Application Configuration
-
-Local database configuration:
-
-```text
-DATABASE_HOSTNAME=db
-DATABASE_PORT=5432
-DATABASE_USERNAME=postgres
-DATABASE_NAME=ecommerce_db
-```
-
-Authentication:
-
-```text
-ALGORITHM=HS256
-ACCESS_TOKEN_EXPIRE_MINUTES=30
-```
-
-Frontend:
-
-```text
-VITE_API_URL=/api
-```
-
-Nginx proxies:
-
-```text
-/api/*
-```
-
-to:
-
-```text
-backend:8000
-```
-
----
-
-# Health Checks
-
-Backend endpoint:
-
-```http
-GET /health
-```
-
-Response:
-
-```json
-{
-  "status": "ok"
-}
-```
-
-This endpoint is suitable for container and Kubernetes health validation.
-
----
-
-# Local Validation
-
-The local environment was validated end-to-end.
-
-| Check | Status |
-|---|---|
-| PostgreSQL startup | ✅ |
-| Backend startup | ✅ |
-| Frontend startup | ✅ |
-| Alembic migration | ✅ |
-| Health endpoint | ✅ |
-| Registration | ✅ |
-| Login | ✅ |
-| JWT authentication | ✅ |
-| Profile retrieval | ✅ |
-| Product retrieval | ✅ |
-| Nginx API proxy | ✅ |
-| Browser rendering | ✅ |
-
-The seeded database returned:
-
-```text
-14 products
-```
-
----
-
-# Containerization
-
-The frontend and backend use independent container images.
-
-```text
-Frontend
-   │
-   ├── React Build
-   └── Nginx Runtime
-
-Backend
-   │
-   ├── FastAPI
-   ├── Uvicorn
-   └── SQLAlchemy
-```
-
----
-
-# Cross-Platform Build Strategy
-
-Development is performed on Apple Silicon.
-
-The EKS worker architecture is x86-64.
-
-Deployment images are therefore built explicitly for:
-
-```text
-linux/amd64
-```
-
-Example:
-
-```bash
-docker buildx build \
-  --platform linux/amd64 \
-  -t cloudcart-backend:v1 \
-  app/backend
-```
-
-This prevents ARM/x86 runtime compatibility issues.
-
----
-
-# Amazon ECR
-
-Private repositories:
-
-```text
-cloudcart-backend
-cloudcart-frontend
-```
+Compose runs Alembic before starting the API. On a fresh local database, `docker compose exec backend python -m app.seed` adds demo data and accounts with known passwords. Keep those accounts local. Open the [storefront](http://127.0.0.1:5173) or [API documentation](http://127.0.0.1:8000/docs). Local Nginx proxies `/api` to FastAPI. Run `docker compose down` from `app/` to stop the stack while retaining the database volume.
