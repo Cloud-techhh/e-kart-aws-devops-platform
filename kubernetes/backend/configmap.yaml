@@ -3,6 +3,7 @@ kind: ConfigMap
 metadata:
   name: cloudcart-backend-config
 data:
+  CORS_ORIGINS: "http://localhost:5173,https://main.d3lnpj5vkb1v6c.amplifyapp.com"
   DATABASE_HOSTNAME: "cloudcart-dev-postgres.cjwu08ysi0vs.ap-south-1.rds.amazonaws.com"
   DATABASE_PORT: "5432"
   DATABASE_NAME: "ecommerce_db"
