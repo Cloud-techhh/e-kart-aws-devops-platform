@@ -29,7 +29,30 @@ The platform follows a layered architecture in which application code, CI, infra
 
 ---
 
-# Architecture
+# Hosting architecture
+
+The frontend is moving to AWS Amplify Hosting. GitHub Actions validates the frontend build. Amplify owns deployment once the GitHub App is connected.
+
+- Frontend — GitHub main → Amplify Hosting → React 18 / Vite → default HTTPS domain `https://main.<app-id>.amplifyapp.com`.
+- Backend — Internet → HTTP Application Load Balancer → Kubernetes Ingress → FastAPI on EKS → private RDS PostgreSQL.
+
+Select the monorepo root `app/frontend` in Amplify. Set `AMPLIFY_MONOREPO_APP_ROOT` to the same path and enable automatic builds on main. The root `amplify.yml` runs `npm ci` and `npm run build` and publishes `dist`. Add this 200 rewrite in Amplify Hosting for BrowserRouter deep links, preserving static files.
+
+```json
+[
+  {
+    "source": "</^[^.]+$|\\.(?!(css|gif|ico|jpg|jpeg|js|png|txt|svg|woff|woff2|ttf|map|json|webp|avif|webmanifest)$)([^.]+$)/>",
+    "target": "/index.html",
+    "status": "200"
+  }
+]
+```
+
+Set the public build variable `VITE_API_URL` to the API base ending in `/api`. The current HTTP ALB URL is for build validation only. Browsers block HTTP API requests from HTTPS pages as mixed content. Before sign-in or checkout, provide an HTTPS API, allow the exact Amplify origin in backend CORS and rebuild. CORS alone cannot fix mixed content.
+
+Kustomize manages only the backend. Frontend manifests, container configuration and ECR repository remain for rollback. Argo CD restoration is pending.
+
+## Previous infrastructure design (historical reference)
 
 ```mermaid
 flowchart TB
@@ -270,7 +293,7 @@ flowchart TB
 
 ---
 
-# End-to-End Delivery Flow
+# Planned backend delivery flow
 
 The platform separates continuous integration from continuous delivery.
 
@@ -305,7 +328,6 @@ Argo CD
    ▼
 Amazon EKS
    │
-   ├── Frontend Deployment
    └── Backend Deployment
           │
           ▼
