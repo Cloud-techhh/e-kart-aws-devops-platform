@@ -17,7 +17,7 @@ spec:
       automountServiceAccountToken: false
       containers:
         - name: cloudcart-backend
-          image: 120300898087.dkr.ecr.ap-south-1.amazonaws.com/cloudcart-backend:79a78e7b492f7e9b5c8239d37e527cb00716ddc4
+          image: 120300898087.dkr.ecr.ap-south-1.amazonaws.com/cloudcart-backend:1592994a4a800559fbada8652c361984f7edaf21
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8000
