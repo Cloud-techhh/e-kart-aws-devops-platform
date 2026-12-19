@@ -4,7 +4,7 @@ Uses native bcrypt with passlib fallback for maximum compatibility across Python
 """
 from datetime import datetime, timedelta, timezone
 import bcrypt
-from jose import JWTError, jwt
+import jwt
 from app.utils.config import settings
 
 
@@ -46,5 +46,5 @@ def decode_access_token(token: str) -> dict | None:
             token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM]
         )
         return payload
-    except JWTError:
+    except jwt.InvalidTokenError:
         return None
