@@ -75,4 +75,5 @@ def health_check():
 
 @app.get("/health", tags=["Health"])
 def health():
+    """Report process health without querying the database."""
     return {"status": "ok"}

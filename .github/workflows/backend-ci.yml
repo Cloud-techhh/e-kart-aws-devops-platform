@@ -6,7 +6,6 @@ on:
     paths:
       - 'app/backend/**'
       - '.github/workflows/backend-ci.yml'
-  workflow_dispatch:
 
 permissions:
   contents: read
@@ -44,6 +43,8 @@ jobs:
     needs: validate
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    outputs:
+      image: ${{ steps.image.outputs.uri }}
     permissions:
       contents: read
       id-token: write
@@ -60,22 +61,72 @@ jobs:
       - name: Log in to ECR
         id: ecr
         uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47 # v2
+      - name: Resolve commit image and avoid overwriting a published SHA
+        id: image
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          echo "uri=$REGISTRY/cloudcart-backend:$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          result=$(aws ecr batch-get-image --repository-name cloudcart-backend \
+            --image-ids imageTag="$GITHUB_SHA" --output json)
+          if jq -e '.images | length == 1' <<< "$result" >/dev/null; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            jq -e '.failures[0].failureCode == "ImageNotFound"' <<< "$result" >/dev/null
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+        if: steps.image.outputs.exists == 'false'
       - name: Build and push linux/amd64
+        if: steps.image.outputs.exists == 'false'
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: ./app/backend
           platforms: linux/amd64
           push: true
-          tags: |
-            ${{ steps.ecr.outputs.registry }}/cloudcart-backend:${{ github.sha }}
-            ${{ steps.ecr.outputs.registry }}/cloudcart-backend:latest
+          tags: ${{ steps.image.outputs.uri }}
           cache-from: type=gha,scope=cloudcart-backend
           cache-to: type=gha,mode=max,scope=cloudcart-backend
-      - name: Report image URIs
+
+  update-manifest:
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+      - name: Commit only the backend container image
         env:
-          IMAGE: ${{ steps.ecr.outputs.registry }}/cloudcart-backend
-          DIGEST: ${{ steps.build.outputs.digest }}
+          IMAGE: ${{ needs.publish.outputs.image }}
         run: |
-          printf '%s\n' "$IMAGE:$GITHUB_SHA" "$IMAGE:latest" "$IMAGE@$DIGEST" | tee -a "$GITHUB_STEP_SUMMARY"
+          manifest=kubernetes/backend/deployment.yaml
+          ruby -ryaml - "$manifest" <<'RUBY'
+          path = ARGV.fetch(0)
+          source = File.read(path)
+          deployment = YAML.safe_load(source)
+          abort unless deployment.dig("metadata", "name") == "cloudcart-backend"
+          containers = deployment.dig("spec", "template", "spec", "containers")
+          matches = containers.select { |c| c["name"] == "cloudcart-backend" }
+          abort unless matches.size == 1
+          container = matches.first
+          old = container.fetch("image")
+          image = ENV.fetch("IMAGE")
+          abort unless image == old.split(":").first + ":" + ENV.fetch("GITHUB_SHA")
+          updated = source.sub(/^( +image: +)#{Regexp.escape(old)}$/) { $1 + image }
+          container["image"] = image
+          abort unless YAML.safe_load(updated) == deployment
+          File.write(path, updated)
+          RUBY
+          git diff --quiet -- "$manifest" && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- "$manifest"
+          git commit -m "chore(deploy): update backend image to ${GITHUB_SHA:0:7}" -- "$manifest"
+          git pull --rebase origin main
+          # Never promote an older build over newer backend sources.
+          git diff --exit-code --quiet "$GITHUB_SHA" origin/main -- app/backend .github/workflows/backend-ci.yml
+          git push origin HEAD:main
