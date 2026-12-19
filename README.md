@@ -1,143 +1,165 @@
-# CloudCart | AWS deployment and GitOps
+# CloudCart · GitOps on Amazon EKS
 
-CloudCart is a production-oriented deployment of [e-kart](https://github.com/prabhu-sagar/e-kart) on AWS in Mumbai. The deployment separates publishing an image from authorizing its rollout, keeping cluster credentials out of CI.
+A production-oriented e-commerce deployment where GitHub Actions publishes scanned images, Argo CD rolls them out, and Kubernetes scales FastAPI with demand.
 
-The frontend runs on **AWS Amplify**. For the backend, **GitHub Actions** publishes a scanned image and changes one line in Git. **Argo CD** reconciles that change on EKS. A **Horizontal Pod Autoscaler** owns the replica count.
+![AWS](https://img.shields.io/badge/AWS-232F3E?style=flat)
+![Terraform](https://img.shields.io/badge/Terraform-623CE4?logo=terraform&logoColor=white)
+![Kubernetes](https://img.shields.io/badge/Kubernetes-326CE5?logo=kubernetes&logoColor=white)
+![Docker](https://img.shields.io/badge/Docker-1769AA?logo=docker&logoColor=white)
+![GitHub Actions](https://img.shields.io/badge/GitHub_Actions-24292F?logo=githubactions&logoColor=white)
+![Argo CD](https://img.shields.io/badge/Argo_CD-B84326?logo=argo&logoColor=white)
+![Trivy](https://img.shields.io/badge/Trivy-006B81?logo=trivy&logoColor=white)
+![Prometheus](https://img.shields.io/badge/Prometheus-BB3721?logo=prometheus&logoColor=white)
+![Grafana](https://img.shields.io/badge/Grafana-8A4800?logo=grafana&logoColor=white)
 
-## Detailed End-to-End Documentation
+[Architecture](#runtime-architecture) · [Release pipeline](#backend-cicd-and-gitops) · [Run locally](#local-development) · [Operations guide](docs/end-to-end-architecture.md)
 
-[CloudCart architecture and operations guide](docs/end-to-end-architecture.md) covers the runtime, network, delivery pipeline, monitoring, deployment from scratch, troubleshooting and safe teardown.
+## Project highlights
 
-[Verified release](https://github.com/Cloud-techhh/e-kart-aws-devops-platform/actions/runs/50533665095) · [Image security review](docs/backend-image-review.md) · [GitOps operations](docs/argocd-readiness.md)
+| Verified result | What was tested |
+| --- | --- |
+| **16,095 requests · 100% HTTP 200** | 90 seconds of internal health checks |
+| **1 → 2 → 1 Ready pods** | CPU-based scale-up and automatic recovery |
+| **0 HIGH / 0 CRITICAL** | Published AMD64 image, including unfixed Trivy findings |
+| **38% smaller image** | 81.7 MB → 50.9 MB |
+| **14 products** | Browser catalog, registration, login and authenticated profile |
 
-## Verified results
+These results come from the development environment on 20 December 2026. [Image review](docs/backend-image-review.md) · [Load-test scope](#load-test-results) · [Verified CI run](https://github.com/Cloud-techhh/e-kart-aws-devops-platform/actions/runs/50533665095)
 
-These are point-in-time observations from the development environment on 20 December 2026. The endpoints may be offline between demonstrations.
-
-| Check | Observed result | Scope |
-| --- | --- | --- |
-| Browser journey | 14 products in the catalog, registration, login and authenticated profile passed | HTTPS storefront and API, with no CORS or mixed-content errors |
-| Controlled load | **16,095 of 16,095 HTTP 200 responses (100%)** in 90 seconds | Internal GET requests to `/health` through the ClusterIP Service |
-| Autoscaling | **1 → 2 → 1** Ready replicas | CPU peaked at 111% of the request. The extra pod became Ready and scaled down automatically. |
-| Image security | **0 HIGH / 0 CRITICAL** | Trivy included unfixed findings on the published AMD64 image. ECR also returned no findings for that build. |
-| Image size | 81.7 MB → 50.9 MB, about 38% smaller | Docker-reported image sizes for the deployed revisions |
-
-The load test measured API liveness. It did not exercise checkout, database throughput or the public gateway at that request rate. Separate HTTPS probes succeeded during scaling, and the products API returned 14 records afterward.
+**Two independent delivery paths.** Amplify builds the React storefront from Git. For FastAPI, GitHub Actions uses OIDC to publish an immutable commit image to ECR. Trivy checks it before a bot updates the Kubernetes manifest. Argo CD deploys the change without giving CI cluster credentials.
 
 ## Runtime architecture
 
 ```mermaid
 flowchart TD
-    Browser["Browser"] -->|HTTPS| Amplify["AWS Amplify · React and Vite"]
-    Browser -->|HTTPS API requests| Gateway["API Gateway · HTTP API"]
-    subgraph VPC["AWS VPC · ap-south-1"]
-        ALB["Internet-facing ALB"]
-        subgraph EKS["EKS · one worker in a private subnet"]
-            Pods["FastAPI pods · 1 to 3"]
-            Service["ClusterIP Service · 8000"]
-            Ingress["Ingress · /api/* and /health"]
-            HPA["CPU-based HPA"]
-            Metrics["Metrics Server"]
-            Prom["Prometheus"]
-            Grafana["Grafana · local port-forward"]
-        end
-        DB[("Private RDS PostgreSQL")]
-    end
-    Gateway -->|HTTP| ALB
-    Ingress -.->|AWS Load Balancer Controller| ALB
-    Ingress -.->|references| Service
-    Service -.->|selects| Pods
-    ALB -->|IP targets on port 8000| Pods
-    Pods -->|PostgreSQL| DB
-    Metrics --> HPA
-    HPA -.->|scales Deployment| Pods
-    Grafana -->|queries| Prom
-    Prom -->|scrapes| Sources["Kubelet and kube-state-metrics"]
+    B["Browser"] -->|HTTPS| A["Amplify · React"]
+    B -->|HTTPS| G["API Gateway"]
+    G -->|HTTP| L["Public ALB"]
+    I["EKS Ingress"] -.->|Controller| L
+    I -.-> S["ClusterIP Service"]
+    S -.->|Selects| P["FastAPI on EKS"]
+    L -->|Pod IPs| P
+    P -->|SQL| R[("Private RDS")]
 ```
 
-Solid arrows show requests or data flow. Dotted arrows show configuration and control. The browser loads the SPA from Amplify and calls API Gateway directly. The ALB uses pod IP targets from the Ingress backend Service.
+Solid arrows show traffic. Dotted arrows show Kubernetes configuration. The Ingress references the Service, and the AWS Load Balancer Controller registers pod IPs with the ALB. The browser calls API Gateway directly after loading the storefront.
 
-**Transport limitation.** API Gateway terminates HTTPS and forwards requests to a public ALB over HTTP. The origin is directly reachable and the final hop is unencrypted. Use disposable test data only. Sensitive workloads need encrypted origin traffic and restricted origin access.
+> [!IMPORTANT]
+> HTTPS ends at API Gateway. The internet-facing ALB accepts HTTP and can be reached directly. Use disposable demo data until origin access is restricted and the gateway-to-ALB connection is encrypted.
+
+### Request flow
+
+A catalog request checks the database path. The separate `/health` route checks API liveness without querying PostgreSQL.
+
+```mermaid
+flowchart TD
+    A["Browser · HTTPS GET"] --> B["API Gateway"]
+    B -->|HTTP proxy| C["ALB · /api/products/?limit=50"]
+    C -->|Port 8000| D["FastAPI · SQLAlchemy"]
+    D -->|Query| E[("PostgreSQL")]
+    E -->|14 rows| F["FastAPI · JSON response"]
+    F --> G["ALB → API Gateway"]
+    G -->|HTTPS 200| H["Browser renders catalog"]
+```
+
+API Gateway uses an HTTP proxy for `ANY /health` and `ANY /api/{proxy+}`. It preserves the path, query and authorization header. FastAPI allows the exact Amplify origin and localhost for development. The HTTPS endpoint resolved the browser’s mixed-content block.
 
 ## Technology stack
 
-| Layer | Tools and responsibilities |
+| Layer | Technologies |
 | --- | --- |
-| Storefront | React 18, Vite, React Router and Axios. [Amplify build](amplify.yml) publishes `app/frontend/dist` from `main`. |
-| API and data | Python 3.12, FastAPI, Uvicorn, SQLAlchemy, Alembic and PostgreSQL |
-| Infrastructure | Terraform, VPC, private subnets, EKS managed node group, IAM, ECR and encrypted Single-AZ RDS |
-| Delivery | Docker Buildx, GitHub Actions, AWS OIDC, Trivy, Kustomize and Argo CD |
-| Operations | Helm, Prometheus, Grafana, kube-state-metrics, Metrics Server and Kubernetes HPA |
+| Storefront | React 18, Vite, Axios, AWS Amplify |
+| API | Python 3.12, FastAPI, Uvicorn, PyJWT |
+| Data | PostgreSQL 16, SQLAlchemy, Alembic, Amazon RDS |
+| Infrastructure | Terraform, VPC, IAM, EKS, ALB, API Gateway |
+| Delivery | Docker Buildx, GitHub Actions, ECR, Trivy, Kustomize, Argo CD |
+| Operations | Helm, Prometheus, Grafana, kube-state-metrics, Metrics Server, HPA |
 
-## Deployment flow
+### Repository structure
 
-1. Provision networking, IAM, registries, EKS and private PostgreSQL. Bootstrap the AWS Load Balancer Controller with its service account role. Supply database and JWT credentials outside Git.
-2. Run Alembic and optional demo seeding as explicit one-time operations. Keep these jobs outside continuous reconciliation.
-3. Bootstrap [Argo CD’s Application](kubernetes/argocd/application.yaml). Its [Kustomize allowlist](kubernetes/kustomization.yaml) reconciles the backend ConfigMap, Deployment, Service, Ingress and HPA. The Ingress provisions the ALB used by the HTTP API.
-4. Amplify builds the frontend with `npm ci` and `npm run build`. Set `VITE_API_URL` to the HTTPS API base ending in `/api`, rebuild, and allow the exact frontend origin in FastAPI. The SPA rewrite preserves static assets.
-5. Install Metrics Server for CPU scaling and the separate monitoring release for observability. Neither the frontend nor monitoring belongs to the backend Application.
+| Path | Start here for |
+| --- | --- |
+| [app/frontend/](app/frontend/) · [amplify.yml](amplify.yml) | Storefront and hosting build |
+| [app/backend/](app/backend/) · [Compose](app/compose.yaml) | API, database migrations and local services |
+| [terraform/](terraform/) | Reusable AWS modules and the dev environment |
+| [.github/workflows/](.github/workflows/) | CI, publishing and OIDC checks |
+| [kubernetes/](kubernetes/kustomization.yaml) | Backend GitOps allowlist |
+| [docs/](docs/) | Architecture, deployment and security evidence |
 
-**Reproducibility.** This diagram describes the verified runtime. The [committed Terraform environment](terraform/environments/dev/) covers only part of it. Worker sizing, NAT, load balancer controller IAM, Amplify and API Gateway changes still require a separate infrastructure review and commit. Review a fresh plan against the correct state before using Terraform.
+## Infrastructure overview
+
+- **Network.** The Mumbai VPC spans two Availability Zones with two public and two private subnets. An Internet Gateway serves the public tier. One NAT Gateway provides private outbound access to GitHub and public registries.
+- **AWS service access.** Private interface endpoints serve ECR API, ECR Docker, STS and EC2. An S3 gateway endpoint carries image-layer traffic.
+- **Compute and data.** One On-Demand `c7i-flex.large` worker runs the backend in a private subnet. RDS PostgreSQL uses encrypted storage, private subnets and a security group restricted to the worker security group.
+
+## Frontend deployment
+
+Amplify tracks `main` with `app/frontend` as its monorepo root. The [build specification](amplify.yml) runs `npm ci` and `npm run build`, then publishes `dist/` to the default Amplify domain. A 200 rewrite supports direct navigation to React routes while preserving static assets.
+
+Vite embeds `VITE_API_URL` at build time. When the gateway changes, set the new HTTPS base ending in `/api` and rebuild. The [frontend workflow](.github/workflows/frontend-ci.yml) validates the build. Amplify owns hosting.
 
 ## Backend CI/CD and GitOps
 
 ```mermaid
 flowchart TD
-    Push["Backend or workflow change on main"] --> Test["Validate FastAPI import and health route"]
-    Test --> Build["Build linux/amd64 with Buildx"]
-    OIDC["GitHub OIDC → AWS STS"] -->|Temporary credentials| Publish
-    Build --> Publish["Publish immutable full SHA tag to ECR"]
-    Publish --> Scan["Scan published image with Trivy"]
-    Scan -->|Scanner error or fixable HIGH or CRITICAL| Halt["Stop promotion"]
-    Scan -->|Pass| Bot["Bot changes only the Deployment image"]
-    Bot --> Git["Rebase and push manifest commit to main"]
-    Git --> Argo["Argo CD watches kubernetes/"]
-    Argo --> Rollout["EKS rolling update"]
-    Rollout --> Ready["New pod Ready, old pod removed"]
+    Code["Push to main"] --> CI["Validate FastAPI"]
+    CI --> Auth["GitHub OIDC → AWS STS"]
+    Auth --> ECR["Push SHA image to ECR"]
+    ECR --> Scan{"Trivy"}
+    Scan -->|Fail| Halt["Stop"]
+    Scan -->|Pass| Bot["Bot updates image"]
+    Bot --> Git["Push manifest"]
+    Git --> Argo["Argo CD sync"]
+    Argo --> Pods["EKS rolling update"]
+    Pods --> Verify["Verify pod and digest"]
 ```
 
-The [backend workflow](.github/workflows/backend-ci.yml) filters pushes to backend source and workflow changes. A manifest-only commit cannot start another image build. A retry reuses the immutable tag and repeats the scan. A separate job with Git write permission checks for newer backend changes before pushing.
+1. [Backend CI](.github/workflows/backend-ci.yml) runs for backend source or workflow changes. It builds for Linux AMD64 and publishes the full Git SHA as an immutable tag. Retries reuse and rescan the existing image.
+2. A separate job with Git write access changes only the [Deployment image](kubernetes/backend/deployment.yaml), rebases and pushes. Manifest-only commits do not trigger another backend build.
+3. [Argo CD](kubernetes/argocd/application.yaml) tracks `main` at `kubernetes/` with automated sync, pruning and self-healing. It manages the backend ConfigMap, Deployment, Service, Ingress and HPA. Database Jobs and frontend workloads stay outside reconciliation.
+4. During the verified rollout, the new pod became Ready before the old pod was removed. The running image digest matched ECR, and Argo CD reported **Synced / Healthy**.
 
-Argo CD tracks `main` with automated sync, pruning and self-healing. Removing a tracked resource can delete its live counterpart. The Deployment omits `spec.replicas` so reconciliation preserves the HPA’s decision. To roll back, verify that the previous image still exists in ECR and revert the image change through Git.
-
-**Trace a release.** [Source b2246ac](https://github.com/Cloud-techhh/e-kart-aws-devops-platform/commit/b2246ac) → [successful pipeline](https://github.com/Cloud-techhh/e-kart-aws-devops-platform/actions/runs/50533665095) → [bot commit e5073b5](https://github.com/Cloud-techhh/e-kart-aws-devops-platform/commit/e5073b5) → Argo CD Synced and Healthy. The running digest matched ECR.
+**Trace the release** · [Source b2246ac](https://github.com/Cloud-techhh/e-kart-aws-devops-platform/commit/b2246ac) → [CI and scan](https://github.com/Cloud-techhh/e-kart-aws-devops-platform/actions/runs/50533665095) → [Bot commit e5073b5](https://github.com/Cloud-techhh/e-kart-aws-devops-platform/commit/e5073b5)
 
 ## Security controls
 
-- The GitHub OIDC trust binds the repository and `main` branch. The publishing job uses temporary credentials for ECR. CI has no Kubernetes deployment credentials.
-- Backend ECR tags are immutable with scan-on-push. Trivy blocks fixable HIGH and CRITICAL vulnerabilities before promotion. Unfixed findings require separate review. See the [package-level review](docs/backend-image-review.md) for the scanner coverage caveat.
-- FastAPI runs as a non-root user with service account token mounting disabled. The backend remains ClusterIP. RDS is private and encrypted at rest with restricted PostgreSQL ingress.
-- Grafana and Argo CD use local port-forwarding. Secrets and Terraform state stay outside version control.
+| Control | What it protects |
+| --- | --- |
+| [OIDC trust](terraform/modules/github-oidc/main.tf) | Repository and branch restrictions, temporary AWS credentials and scoped ECR access |
+| [ECR policy](terraform/modules/ecr/main.tf) | Backend tag immutability and scan-on-push |
+| Trivy gate | Blocks promotion on scanner failure or fixable HIGH and CRITICAL findings. The separate image review included unfixed advisories. |
+| [Container runtime](app/backend/Dockerfile) | Digest-pinned Alpine base, targeted package fixes and non-root execution |
+| Workload isolation | ClusterIP backend, disabled pod token mounting and credentials supplied separately from Git |
 
 ## Monitoring and autoscaling
 
-The six-panel dashboard shows backend CPU, memory, restarts, available versus desired replicas, and node CPU and memory. Prometheus scrapes every 30 seconds. All three targets were up. Monitoring used about 11m CPU and 306 MiB of working memory in one light-load sample. See the [monitoring access guide](docs/end-to-end-architecture.md#monitoring-and-autoscaling) for validation commands.
+Prometheus sampled three healthy targets every 30 seconds. Six Grafana panels showed backend CPU, memory, restarts, available versus desired replicas, and node CPU and memory. Grafana stayed private behind temporary localhost port-forwarding.
 
-Metrics Server supplies the HPA independently of Prometheus. The [HPA](kubernetes/backend/hpa.yaml) targets 60% of a 100m CPU request, approximately 60m per pod. The backend retains its 300m CPU limit and 128 MiB / 384 MiB memory request and limit.
+Metrics Server independently supplied CPU data to the [HPA](kubernetes/backend/hpa.yaml). The target is **60% of a 100m CPU request** per pod. The HPA can run one to three replicas. Git omits the replica count so Argo CD self-healing preserves scaling decisions.
 
-| Test phase | Ready replicas | Backend CPU relative to request | Node CPU |
+### Load-test results
+
+A temporary client sent **16,095 GET requests** to the internal `/health` endpoint in 90 seconds. **All returned HTTP 200.** Separate public HTTPS probes succeeded during scaling.
+
+| Sample | Ready pods | CPU vs. request | Node CPU |
 | --- | ---: | ---: | ---: |
 | Before | 1 | 2% | 4% |
-| During, sampled peaks | 2 | 111% | 18% |
+| During, peak | 2 | 111% | 18% |
 | After | 1 | 2% | 4% |
 
-Scale-up waits 15 seconds and adds at most one pod per 45 seconds. Scale-down waits 120 seconds and removes at most one per minute. The worker showed no memory pressure. The configured ceiling of three replicas was not exercised.
+The HPA returned to one replica after its 120-second stabilization window. The test measured internal liveness and scaling. Checkout throughput, sustained database load, a third replica and worker failure remain untested.
 
 ## Cost and availability tradeoffs
 
-| Choice | Benefit and limitation |
-| --- | --- |
-| One On-Demand c7i-flex.large worker | Limits compute spend. HPA shares the same worker, so node failure interrupts the API. |
-| Single-AZ RDS | Reduces database cost and leaves no Multi-AZ standby. |
-| One NAT Gateway | Supports GitHub and external registry access. Both private subnets depend on one AZ, and cross-AZ traffic can incur charges. |
-| Lightweight monitoring | Six-hour retention, ephemeral volumes and no public monitoring load balancer. Pod replacement loses local history. Grafana used about 81% of its memory limit in one sample. |
-| Five-image ECR lifecycle policy | Bounds registry storage and shortens the rollback window. |
+- **One worker.** Lower compute spend, but a node failure interrupts every replica.
+- **Single-AZ RDS and one NAT Gateway.** Lower recurring cost with no database standby and a shared egress dependency.
+- **Lightweight monitoring.** Six-hour retention and ephemeral storage limit overhead. Replacing pods discards local history.
+- **Five-image ECR lifecycle.** Check the previous digest still exists before a Git rollback.
+- **Default AWS domains.** No custom domain or customer-managed certificate. The public HTTP origin remains a hardening priority.
 
-EKS, the worker, RDS, NAT, ALB and interface endpoints can incur charges even when the storefront is idle. Review idle resources and backups before any teardown.
+## Local development
 
-## Run locally
-
-The application is adapted from [prabhu-sagar/e-kart](https://github.com/prabhu-sagar/e-kart), originally checked out at `fd0ef9b`. Start Docker and run from the repository root with Docker Compose and OpenSSL available.
+CloudCart adapts [e-kart](https://github.com/prabhu-sagar/e-kart) for AWS. To run the application locally, start Docker and use Compose v2 and OpenSSL from the repository root.
 
 ```sh
 cd app
@@ -146,8 +168,28 @@ if [ ! -f .env ]; then
     "$(openssl rand -hex 24)" "$(openssl rand -hex 32)" > .env)
 fi
 docker compose up --build -d --wait
-docker compose ps
 curl -fsS http://127.0.0.1:8000/health
 ```
 
-Compose runs Alembic before starting the API. On a fresh local database, `docker compose exec backend python -m app.seed` adds demo data and accounts with known passwords. Keep those accounts local. Open the [storefront](http://127.0.0.1:5173) or [API documentation](http://127.0.0.1:8000/docs). Local Nginx proxies `/api` to FastAPI. Run `docker compose down` from `app/` to stop the stack while retaining the database volume.
+Compose runs Alembic before starting the API. For an empty local database, load demo data with `docker compose exec -T backend python -m app.seed >/dev/null`. Keep the demo accounts local.
+
+Open the storefront at `http://127.0.0.1:5173` and API docs at `http://127.0.0.1:8000/docs`. Run `docker compose down` from `app/` to stop services and retain the database volume.
+
+## Deployment and cleanup
+
+**Before deploying**, compare the [public Terraform snapshot](terraform/environments/dev/) with the [verified architecture](docs/end-to-end-architecture.md#repository-map). The snapshot omits live changes for NAT, worker sizing, controller IAM, Amplify and API Gateway. The separate monitoring chart is also outside the public tree.
+
+1. Review the AWS account, state and Terraform plan. Provision networking, identity, ECR, EKS and private RDS.
+2. Bootstrap the load balancer controller. Publish a verified image and run migrations before routing traffic. Seed an empty demo database only once.
+3. Install Metrics Server and Argo CD, then reconcile the backend. Connect API Gateway to the ALB, build Amplify and validate CORS, health and the catalog.
+
+> [!WARNING]
+> The dev RDS configuration skips the final snapshot. Before teardown, pause delivery, stop writers and verify a recoverable backup. Remove the Ingress while its controller can still clean up the ALB. Review the full destroy plan against the correct state and check for billable resources afterward.
+
+## Detailed End-to-End Documentation
+
+[Read the CloudCart architecture and operations guide](docs/end-to-end-architecture.md) · [Deploy from scratch](docs/end-to-end-architecture.md#deploy-from-scratch) · [Troubleshooting](docs/end-to-end-architecture.md#troubleshooting-lessons) · [Safe teardown](docs/end-to-end-architecture.md#safe-teardown)
+
+## Architecture walkthrough
+
+> The key decision was to keep cluster access out of CI. GitHub Actions publishes a scanned image and records its SHA in Git. Argo CD rolls it out, while the HPA controls how many pods run. That separation lets me trace a release to a commit and explain why scaling survives a Git sync. The single-worker design kept the lab small. I would secure the HTTP origin and add redundancy before handling sensitive traffic.
