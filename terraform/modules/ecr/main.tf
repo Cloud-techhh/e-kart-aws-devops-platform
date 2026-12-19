@@ -1,7 +1,7 @@
 resource "aws_ecr_repository" "this" {
   for_each             = var.repository_names
   name                 = each.value
-  image_tag_mutability = "MUTABLE"
+  image_tag_mutability = contains(var.immutable_repositories, each.value) ? "IMMUTABLE" : "MUTABLE"
 
   image_scanning_configuration {
     scan_on_push = true

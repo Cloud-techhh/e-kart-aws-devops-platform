@@ -89,6 +89,23 @@ jobs:
           cache-from: type=gha,scope=cloudcart-backend
           cache-to: type=gha,mode=max,scope=cloudcart-backend
 
+      # Scan retries too, even when the immutable SHA already exists.
+      - name: Trivy gate for fixable HIGH and CRITICAL vulnerabilities
+        env:
+          IMAGE: ${{ steps.image.outputs.uri }}
+          TRIVY_VERSION: '0.77.0'
+          TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" \
+            --output trivy.tar.gz
+          echo "$TRIVY_SHA256  trivy.tar.gz" | sha256sum --check -
+          tar -xzf trivy.tar.gz trivy
+          ./trivy image --image-src remote --platform linux/amd64 \
+            --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
+            --exit-code 1 --no-progress --timeout 10m "$IMAGE"
+
   update-manifest:
     needs: publish
     runs-on: ubuntu-latest

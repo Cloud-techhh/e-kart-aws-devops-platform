@@ -6,8 +6,9 @@ module "vpc" {
 }
 
 module "ecr" {
-  source           = "../../modules/ecr"
-  repository_names = ["cloudcart-frontend", "cloudcart-backend"]
+  source                 = "../../modules/ecr"
+  repository_names       = ["cloudcart-frontend", "cloudcart-backend"]
+  immutable_repositories = ["cloudcart-backend"]
 }
 
 output "ecr_repository_urls" {
