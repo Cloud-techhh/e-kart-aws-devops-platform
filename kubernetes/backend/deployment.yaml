@@ -3,7 +3,7 @@ kind: Deployment
 metadata:
   name: cloudcart-backend
   annotations:
-    gitops-test: "v1"
+    gitops-test: "v2"
 spec:
   replicas: 1
   selector:
